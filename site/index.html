@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="referrer" content="no-referrer">
+    <meta name="theme-color" content="#17294b">
+    <title>STI Photobooth Photo Upload</title>
+    <link rel="icon" href="data:,">
+    <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+    <main class="upload-card">
+        <p class="eyebrow">STI PHOTOBOOTH</p>
+        <h1>Send your photos</h1>
+        <p class="intro">Choose the photos you want the booth operator to receive. Your private upload link is valid for one batch and expires in 24 hours.</p>
+
+        <form id="uploadForm">
+            <label for="name">Name or group <span>(optional)</span></label>
+            <input id="name" name="name" maxlength="100" autocomplete="name" placeholder="Your name or group">
+
+            <label for="photos">Photos</label>
+            <input id="photos" name="photos" type="file" accept="image/jpeg,image/png,image/webp" multiple required>
+            <small>JPEG, PNG, or WebP. Up to 30 images, 25 MB per image, 200 MB total.</small>
+
+            <button id="submitButton" type="submit">Upload photos</button>
+        </form>
+
+        <div id="progressWrap" hidden>
+            <div class="progress-track"><div id="progressBar"></div></div>
+            <p id="progressText">Preparing upload…</p>
+        </div>
+        <p id="uploadStatus" role="status" aria-live="polite"></p>
+    </main>
+    <script src="./config.js"></script>
+    <script src="./upload.js"></script>
+</body>
+</html>

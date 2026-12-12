@@ -11,12 +11,11 @@ from PIL import Image
 import app as photobooth
 
 
-class PortalTestCase(unittest.TestCase):
+class OperatorTestCase(unittest.TestCase):
     def setUp(self):
         self.temporary_directory = tempfile.TemporaryDirectory()
         self.root = Path(self.temporary_directory.name)
         self.original_config = photobooth.app.config.copy()
-        self.original_database = photobooth.PORTAL_DB
         photobooth.app.config.update(
             TESTING=True,
             DATA_DIR=str(self.root),
@@ -27,15 +26,11 @@ class PortalTestCase(unittest.TestCase):
         )
         for folder in ("UPLOAD_FOLDER", "OUTPUT_FOLDER", "TEMPLATE_FOLDER", "STICKER_FOLDER"):
             Path(photobooth.app.config[folder]).mkdir(parents=True, exist_ok=True)
-        photobooth.PORTAL_DB = self.root / "portal.sqlite3"
-        photobooth.init_portal_db()
-        self.portal_mode = photobooth.PORTAL_MODE
-        photobooth.PORTAL_MODE = True
         self.environment = patch.dict(
             os.environ,
             {
                 "PORTAL_OPERATOR_TOKEN": "operator-secret",
-                "PORTAL_URL": "https://portal.example",
+                "PORTAL_URL": "https://worker.example",
             },
         )
         self.environment.start()
@@ -43,9 +38,7 @@ class PortalTestCase(unittest.TestCase):
 
     def tearDown(self):
         self.environment.stop()
-        photobooth.PORTAL_MODE = self.portal_mode
         photobooth.app.config.update(self.original_config)
-        photobooth.PORTAL_DB = self.original_database
         self.temporary_directory.cleanup()
 
     @staticmethod
@@ -56,69 +49,85 @@ class PortalTestCase(unittest.TestCase):
         result.seek(0)
         return result
 
-    def test_private_invite_is_one_use_and_claimed_by_operator(self):
-        headers = {"Authorization": "Bearer operator-secret"}
-        unauthorized_invite = self.client.post("/api/portal/invites", json={})
-        self.assertEqual(unauthorized_invite.status_code, 401)
-        invite = self.client.post("/api/portal/invites", json={}, headers=headers).get_json()
-        token = invite["upload_path"].rsplit("/", 1)[-1]
-        self.assertEqual(self.client.get("/upload").status_code, 200)
-        self.assertEqual(self.client.get(invite["upload_path"]).status_code, 200)
+    def test_operator_sync_pulls_files_then_acknowledges_manifest(self):
+        job_id = "4be6f5ea2bdb4f079fb021d3ec984732"
+        remote_job = {
+            "id": job_id,
+            "name": "Remote Group",
+            "created_at": "2026-01-01T10:00:00+00:00",
+            "photos": [{"filename": "portrait.png", "size": 20}],
+        }
+        calls = []
 
-        uploaded = self.client.post(
-            "/api/portal/upload",
-            data={
-                "invite_token": token,
-                "name": "STI Group",
-                "photos": [
-                    (self.png_bytes(), "portrait.png"),
-                    (self.png_bytes(), "second.png"),
-                ],
-            },
-            content_type="multipart/form-data",
-        )
-        self.assertEqual(uploaded.status_code, 201)
-        repeated_upload = self.client.post(
-            "/api/portal/upload",
-            data={"invite_token": token, "photos": (self.png_bytes(), "again.png")},
-            content_type="multipart/form-data",
-        )
-        self.assertEqual(repeated_upload.status_code, 403)
+        def fake_portal_request(path, data=None, method=None):
+            calls.append((path, method))
+            if path == "/api/operator/jobs":
+                return json.dumps({"jobs": [remote_job]}).encode()
+            return b'{"success": true}'
 
-        unauthorized = self.client.post("/api/portal/jobs/claim", json={})
-        self.assertEqual(unauthorized.status_code, 401)
+        def fake_portal_download(path, destination):
+            self.assertEqual(path, f"/api/operator/jobs/{job_id}/photos/0")
+            destination.write_bytes(self.png_bytes().read())
 
-        claim = self.client.post("/api/portal/jobs/claim", json={}, headers=headers)
-        payload = claim.get_json()["job"]
-        self.assertEqual(payload["name"], "STI Group")
-        self.assertEqual(len(payload["photos"]), 2)
+        with patch.object(photobooth, "portal_request", side_effect=fake_portal_request), patch.object(
+            photobooth, "portal_download", side_effect=fake_portal_download
+        ):
+            response = self.client.post("/api/portal/sync")
 
-        photo = payload["photos"][0]
-        download = self.client.get(
-            f"/api/portal/jobs/{payload['id']}/photos/{photo['id']}",
-            headers=headers,
-        )
-        self.assertEqual(download.status_code, 200)
-        self.assertTrue(download.data.startswith(b"\x89PNG"))
-        download.close()
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()["pulled"], [job_id])
+        self.assertIn((f"/api/operator/jobs/{job_id}/received", None), calls)
+        local_job = self.client.get("/api/jobs").get_json()["jobs"][0]
+        self.assertEqual(local_job["name"], "Remote Group")
+        self.assertEqual(local_job["source"], "cloudflare-r2")
+        self.assertTrue((Path(photobooth.app.config["UPLOAD_FOLDER"]) / job_id / "photo-001.png").exists())
 
-        received = self.client.post(
-            f"/api/portal/jobs/{payload['id']}/received",
-            json={},
-            headers=headers,
-        )
-        self.assertEqual(received.status_code, 200)
-        self.assertTrue((Path(photobooth.app.config["UPLOAD_FOLDER"]) / payload["id"] / "photo-001.png").exists())
-        retained = self.client.get(
-            f"/api/portal/jobs/{payload['id']}/photos/{photo['id']}",
-            headers=headers,
-        )
-        self.assertEqual(retained.status_code, 200)
-        retained.close()
-        self.assertIsNone(self.client.post("/api/portal/jobs/claim", json={}, headers=headers).get_json()["job"])
+    def test_existing_local_job_is_acknowledged_without_downloading_again(self):
+        job_id = "4be6f5ea2bdb4f079fb021d3ec984732"
+        local_dir = Path(photobooth.app.config["UPLOAD_FOLDER"]) / job_id
+        local_dir.mkdir()
+        (local_dir / "job.json").write_text(json.dumps({
+            "id": job_id,
+            "name": "Already pulled",
+            "created_at": "2026-01-01T10:00:00+00:00",
+            "photos": [],
+        }))
+        calls = []
+
+        def fake_portal_request(path, data=None, method=None):
+            calls.append(path)
+            if path == "/api/operator/jobs":
+                return json.dumps({"jobs": [{
+                    "id": job_id, "name": "Already pulled",
+                    "created_at": "2026-01-01T10:00:00+00:00", "photos": []
+                }]}).encode()
+            return b'{"success": true}'
+
+        with patch.object(photobooth, "portal_request", side_effect=fake_portal_request), patch.object(
+            photobooth, "portal_download"
+        ) as download:
+            response = self.client.post("/api/portal/sync")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()["pulled"], [])
+        self.assertIn(f"/api/operator/jobs/{job_id}/received", calls)
+        download.assert_not_called()
+
+    def test_operator_invite_link_uses_worker_url(self):
+        with patch.object(
+            photobooth,
+            "portal_request",
+            return_value=json.dumps({"upload_url": "https://mark.github.io/booth/?invite=token"}).encode(),
+        ) as worker_request:
+            response = self.client.post("/api/portal/invite")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.get_json()["upload_url"], "https://mark.github.io/booth/?invite=token")
+        worker_request.assert_called_once_with("/api/operator/invites", {})
+
+    def test_legacy_hosted_upload_endpoints_are_removed(self):
+        self.assertEqual(self.client.get("/upload").status_code, 404)
+        self.assertEqual(self.client.post("/api/portal/upload").status_code, 404)
 
     def test_layout_config_rejects_points_outside_template(self):
-        photobooth.PORTAL_MODE = False
         template_path = Path(photobooth.app.config["TEMPLATE_FOLDER"]) / "layout.png"
         Image.new("RGBA", (100, 100), (0, 0, 0, 0)).save(template_path)
         invalid = self.client.post(
@@ -137,50 +146,7 @@ class PortalTestCase(unittest.TestCase):
         )
         self.assertEqual(valid.status_code, 200)
 
-    def test_portal_does_not_expose_operator_pages_or_apis(self):
-        self.assertEqual(self.client.get("/admin").status_code, 404)
-        self.assertEqual(self.client.get("/api/jobs").status_code, 404)
-        self.assertEqual(self.client.post("/api/settings", json={}).status_code, 404)
-
-    def test_operator_sync_pulls_files_without_deleting_portal_copy(self):
-        photobooth.PORTAL_MODE = False
-        job_id = "4be6f5ea2bdb4f079fb021d3ec984732"
-        photo_id = "01e6f5ea2bdb4f079fb021d3ec984733"
-        remote_job = {
-            "id": job_id,
-            "name": "Remote Group",
-            "created_at": "2026-01-01T10:00:00+00:00",
-            "photos": [{"id": photo_id, "filename": "portrait.png"}],
-        }
-
-        claimed = False
-
-        def fake_portal_request(path, data=None, method=None):
-            nonlocal claimed
-            if path.endswith("/claim"):
-                if claimed:
-                    return b'{"job": null}'
-                claimed = True
-                return json.dumps({"job": remote_job}).encode()
-            return b'{"success": true}'
-
-        def fake_portal_download(_path, destination):
-            destination.write_bytes(self.png_bytes().read())
-
-        with patch.object(photobooth, "portal_request", side_effect=fake_portal_request), patch.object(
-            photobooth, "portal_download", side_effect=fake_portal_download
-        ) as download:
-            response = self.client.post("/api/portal/sync")
-
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.get_json()["pulled"], [job_id])
-        self.assertEqual(download.call_count, 1)
-        local_job = self.client.get("/api/jobs").get_json()["jobs"][0]
-        self.assertEqual(local_job["name"], "Remote Group")
-        self.assertTrue((Path(photobooth.app.config["UPLOAD_FOLDER"]) / job_id / "photo-001.png").exists())
-
-    def test_operator_generates_print_files_from_uploaded_images(self):
-        photobooth.PORTAL_MODE = False
+    def test_operator_generates_preview_and_print_files_from_local_images(self):
         with patch.object(
             photobooth,
             "load_settings",
@@ -207,7 +173,6 @@ class PortalTestCase(unittest.TestCase):
             )
             self.assertEqual(preview.status_code, 200)
             preview_file = Path(photobooth.app.config["OUTPUT_FOLDER"]) / preview.get_json()["preview_url"].split("/")[-1]
-            self.assertTrue(preview_file.is_file())
             with Image.open(preview_file) as preview_image:
                 self.assertEqual(preview_image.size, (300, 900))
 

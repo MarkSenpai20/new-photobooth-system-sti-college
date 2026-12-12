@@ -1,22 +1,17 @@
-import hmac
-import hashlib
 import io
 import json
 import os
-import secrets
 import shutil
-import sqlite3
 import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from flask import Flask, abort, jsonify, render_template, request, send_from_directory
+from flask import Flask, jsonify, render_template, request, send_from_directory
 from PIL import Image, ImageDraw, UnidentifiedImageError
 from werkzeug.utils import secure_filename
 
@@ -25,9 +20,7 @@ from image_processor import create_a4_layout, create_photostrip
 
 ROOT_DIR = Path(__file__).resolve().parent
 DATA_DIR = Path(os.environ.get("DATA_DIR", ROOT_DIR)).resolve()
-PORTAL_MODE = os.environ.get("APP_MODE", "operator").lower() == "portal"
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".webp"}
-MAX_PORTAL_PHOTOS = 30
 MAX_TEMPLATE_PIXELS = 30_000_000
 MAX_INPUT_PIXELS = 60_000_000
 
@@ -45,80 +38,10 @@ for folder_key in ("UPLOAD_FOLDER", "OUTPUT_FOLDER", "TEMPLATE_FOLDER", "STICKER
     Path(app.config[folder_key]).mkdir(parents=True, exist_ok=True)
 
 SETTINGS_FILE = DATA_DIR / "settings.json"
-PORTAL_DB = DATA_DIR / "portal.sqlite3"
 
 
 def utc_now():
     return datetime.now(timezone.utc).isoformat()
-
-
-def db_connect():
-    connection = sqlite3.connect(PORTAL_DB, timeout=30)
-    connection.row_factory = sqlite3.Row
-    return connection
-
-
-@contextmanager
-def db_session():
-    connection = db_connect()
-    try:
-        yield connection
-        connection.commit()
-    except Exception:
-        connection.rollback()
-        raise
-    finally:
-        connection.close()
-
-
-def init_portal_db():
-    with db_session() as db:
-        db.executescript(
-            """
-            CREATE TABLE IF NOT EXISTS portal_jobs (
-                id TEXT PRIMARY KEY,
-                name TEXT NOT NULL,
-                status TEXT NOT NULL CHECK (status IN ('pending', 'claimed', 'received')),
-                created_at TEXT NOT NULL,
-                lease_until REAL
-            );
-            CREATE TABLE IF NOT EXISTS portal_photos (
-                id TEXT PRIMARY KEY,
-                job_id TEXT NOT NULL REFERENCES portal_jobs(id),
-                filename TEXT NOT NULL,
-                stored_name TEXT NOT NULL,
-                content_type TEXT NOT NULL,
-                size INTEGER NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS portal_invites (
-                token_hash TEXT PRIMARY KEY,
-                created_at TEXT NOT NULL,
-                expires_at REAL NOT NULL,
-                used_at TEXT
-            );
-            CREATE INDEX IF NOT EXISTS portal_jobs_status_created
-                ON portal_jobs(status, created_at);
-            """
-        )
-
-
-init_portal_db()
-
-
-@app.before_request
-def restrict_portal_routes():
-    if PORTAL_MODE and request.endpoint not in {
-        "static",
-        "home",
-        "upload_page",
-        "upload_invite_page",
-        "portal_upload",
-        "portal_claim_job",
-        "portal_create_invite",
-        "portal_download_photo",
-        "portal_job_action",
-    }:
-        abort(404)
 
 
 def load_settings():
@@ -139,47 +62,6 @@ def save_settings(settings):
     temporary_path = SETTINGS_FILE.with_suffix(".tmp")
     temporary_path.write_text(json.dumps(settings, indent=2), encoding="utf-8")
     os.replace(temporary_path, SETTINGS_FILE)
-
-
-def is_operator_request():
-    configured_token = os.environ.get("PORTAL_OPERATOR_TOKEN", "")
-    if not configured_token:
-        return False, ("Portal operator API is not configured.", 503)
-    supplied_token = request.headers.get("Authorization", "")
-    expected = f"Bearer {configured_token}"
-    if not hmac.compare_digest(supplied_token, expected):
-        return False, ("Unauthorized.", 401)
-    return True, None
-
-
-def portal_operator_required():
-    authorized, error = is_operator_request()
-    if not authorized:
-        message, status = error
-        return jsonify({"error": message}), status
-    return None
-
-
-def portal_is_enabled():
-    return PORTAL_MODE
-
-
-def invite_token_hash(token):
-    if not isinstance(token, str) or not 32 <= len(token) <= 128:
-        return None
-    return hashlib.sha256(token.encode("utf-8")).hexdigest()
-
-
-def invite_is_available(token):
-    token_hash = invite_token_hash(token)
-    if not token_hash:
-        return False
-    with db_session() as db:
-        row = db.execute(
-            "SELECT 1 FROM portal_invites WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?",
-            (token_hash, time.time()),
-        ).fetchone()
-    return row is not None
 
 
 def valid_image_file(path):
@@ -275,22 +157,6 @@ def create_local_job(name, files):
         raise
 
 
-def portal_job_payload(db, job_row):
-    photos = db.execute(
-        """
-        SELECT id, filename, content_type, size
-        FROM portal_photos WHERE job_id = ? ORDER BY rowid
-        """,
-        (job_row["id"],),
-    ).fetchall()
-    return {
-        "id": job_row["id"],
-        "name": job_row["name"],
-        "created_at": job_row["created_at"],
-        "photos": [dict(photo) for photo in photos],
-    }
-
-
 def portal_connection():
     portal_url = os.environ.get("PORTAL_URL", "").strip().rstrip("/")
     token = os.environ.get("PORTAL_OPERATOR_TOKEN", "")
@@ -306,7 +172,7 @@ def portal_connection():
     if parsed_url.scheme != "https" and not (
         parsed_url.scheme == "http" and parsed_url.hostname in {"localhost", "127.0.0.1"}
     ):
-        raise RuntimeError("PORTAL_URL must use HTTPS except for localhost development.")
+        raise RuntimeError("PORTAL_URL must be an HTTPS Cloudflare Worker URL.")
     return portal_url, token
 
 
@@ -343,52 +209,52 @@ def portal_download(path, destination):
 
 
 def pull_remote_job():
-    claim_response = portal_request("/api/portal/jobs/claim", {})
-    job = json.loads(claim_response.decode("utf-8"))
-    if not job.get("job"):
-        return None
+    response = portal_request("/api/operator/jobs", method="GET")
+    remote_jobs = json.loads(response.decode("utf-8")).get("jobs", [])
+    pulled = []
+    for remote_job in remote_jobs:
+        remote_id = str(uuid.UUID(remote_job["id"]).hex)
+        final_dir = Path(app.config["UPLOAD_FOLDER"]) / remote_id
+        if final_dir.exists():
+            portal_request(f"/api/operator/jobs/{remote_id}/received", {})
+            continue
 
-    remote_job = job["job"]
-    remote_id = str(uuid.UUID(remote_job["id"]).hex)
-    final_dir = Path(app.config["UPLOAD_FOLDER"]) / remote_id
-    if final_dir.exists():
-        portal_request(f"/api/portal/jobs/{remote_id}/received", {})
-        return remote_id
+        temporary_dir = Path(tempfile.mkdtemp(prefix=".pull-", dir=app.config["UPLOAD_FOLDER"]))
+        try:
+            downloaded_names = []
+            for index, photo in enumerate(remote_job["photos"]):
+                extension = Path(secure_filename(photo["filename"])).suffix.lower()
+                if extension not in IMAGE_EXTENSIONS:
+                    raise ValueError("The Worker returned an unsupported image extension.")
+                local_name = f"photo-{index + 1:03d}{extension}"
+                photo_path = temporary_dir / local_name
+                portal_download(
+                    f"/api/operator/jobs/{remote_id}/photos/{index}",
+                    photo_path,
+                )
+                if not valid_image_file(photo_path):
+                    raise ValueError(f"The downloaded image {local_name} is invalid.")
+                downloaded_names.append(local_name)
 
-    temporary_dir = Path(tempfile.mkdtemp(prefix=".pull-", dir=app.config["UPLOAD_FOLDER"]))
-    try:
-        downloaded_names = []
-        for index, photo in enumerate(remote_job["photos"], start=1):
-            extension = Path(secure_filename(photo["filename"])).suffix.lower()
-            if extension not in IMAGE_EXTENSIONS:
-                raise ValueError("The portal returned an unsupported image extension.")
-            local_name = f"photo-{index:03d}{extension}"
-            photo_path = temporary_dir / local_name
-            portal_download(
-                f"/api/portal/jobs/{remote_id}/photos/{photo['id']}",
-                photo_path,
-            )
-            if not valid_image_file(photo_path):
-                raise ValueError(f"The downloaded image {local_name} is invalid.")
-            downloaded_names.append(local_name)
-
-        metadata = {
-            "id": remote_id,
-            "name": remote_job["name"],
-            "created_at": remote_job["created_at"],
-            "source": "portal",
-            "portal_job_id": remote_id,
-            "photos": downloaded_names,
-        }
-        (temporary_dir / "job.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
-        os.replace(temporary_dir, final_dir)
-        portal_request(f"/api/portal/jobs/{remote_id}/received", {})
-        return remote_id
-    except Exception:
-        if temporary_dir.exists():
-            shutil.rmtree(temporary_dir, ignore_errors=True)
-        portal_request(f"/api/portal/jobs/{remote_id}/release", {})
-        raise
+            if not downloaded_names:
+                raise ValueError("The Worker returned an upload with no photos.")
+            metadata = {
+                "id": remote_id,
+                "name": remote_job["name"],
+                "created_at": remote_job["created_at"],
+                "source": "cloudflare-r2",
+                "portal_job_id": remote_id,
+                "photos": downloaded_names,
+            }
+            (temporary_dir / "job.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
+            os.replace(temporary_dir, final_dir)
+            portal_request(f"/api/operator/jobs/{remote_id}/received", {})
+            pulled.append(remote_id)
+        except Exception:
+            if temporary_dir.exists():
+                shutil.rmtree(temporary_dir, ignore_errors=True)
+            raise
+    return pulled
 
 
 def validate_layout_config(config, template_path):
@@ -422,23 +288,7 @@ def request_too_large(_error):
 
 @app.route("/")
 def home():
-    if portal_is_enabled():
-        return render_template("upload.html", invite_token="")
     return render_template("admin.html")
-
-
-@app.route("/upload")
-def upload_page():
-    if not portal_is_enabled():
-        return "Not found", 404
-    return render_template("upload.html", invite_token="")
-
-
-@app.route("/upload/<token>")
-def upload_invite_page(token):
-    if not portal_is_enabled() or not invite_is_available(token):
-        return "This private upload link is invalid or has already been used.", 404
-    return render_template("upload.html", invite_token=token)
 
 
 @app.route("/admin")
@@ -717,15 +567,8 @@ def generate_job(job_id):
 
 @app.route("/api/portal/sync", methods=["POST"])
 def sync_portal():
-    if PORTAL_MODE:
-        return jsonify({"error": "Cloud sync is only available in operator mode."}), 400
     try:
-        pulled = []
-        for _ in range(20):
-            job_id = pull_remote_job()
-            if job_id is None:
-                break
-            pulled.append(job_id)
+        pulled = pull_remote_job()
         return jsonify({"success": True, "pulled": pulled, "jobs": local_jobs()})
     except (RuntimeError, ValueError, OSError, urllib.error.URLError, urllib.error.HTTPError, json.JSONDecodeError) as error:
         return jsonify({"error": str(error)}), 502
@@ -733,12 +576,9 @@ def sync_portal():
 
 @app.route("/api/portal/invite", methods=["POST"])
 def create_upload_invite():
-    if PORTAL_MODE:
-        return jsonify({"error": "Upload links are created from the operator app."}), 400
     try:
-        result = json.loads(portal_request("/api/portal/invites", {}).decode("utf-8"))
-        portal_url, _token = portal_connection()
-        return jsonify({"success": True, "upload_url": f"{portal_url}{result['upload_path']}"})
+        result = json.loads(portal_request("/api/operator/invites", {}).decode("utf-8"))
+        return jsonify({"success": True, "upload_url": result["upload_url"]})
     except (
         RuntimeError,
         ValueError,
@@ -751,168 +591,12 @@ def create_upload_invite():
         return jsonify({"error": str(error)}), 502
 
 
-@app.route("/api/portal/invites", methods=["POST"])
-def portal_create_invite():
-    auth_error = portal_operator_required()
-    if auth_error:
-        return auth_error
-    token = secrets.token_urlsafe(32)
-    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
-    with db_session() as db:
-        db.execute(
-            "INSERT INTO portal_invites (token_hash, created_at, expires_at) VALUES (?, ?, ?)",
-            (token_hash, utc_now(), time.time() + 24 * 60 * 60),
-        )
-    return jsonify({"upload_path": f"/upload/{token}"})
-
-
-@app.route("/api/portal/upload", methods=["POST"])
-def portal_upload():
-    if not portal_is_enabled():
-        return jsonify({"error": "Uploads are not enabled on this app."}), 404
-    token = request.form.get("invite_token", "")
-    token_hash = invite_token_hash(token)
-    if not token_hash:
-        return jsonify({"error": "A valid private upload link is required."}), 403
-    files = request.files.getlist("photos")
-    if not files or len(files) > MAX_PORTAL_PHOTOS:
-        return jsonify({"error": f"Choose between 1 and {MAX_PORTAL_PHOTOS} images."}), 400
-
-    job_id = uuid.uuid4().hex
-    job_dir = Path(app.config["UPLOAD_FOLDER"]) / job_id
-    saved = []
-    with db_session() as db:
-        db.execute("BEGIN IMMEDIATE")
-        invite = db.execute(
-            "SELECT 1 FROM portal_invites WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?",
-            (token_hash, time.time()),
-        ).fetchone()
-        if not invite:
-            return jsonify({"error": "This private upload link is invalid or has already been used."}), 403
-        job_dir.mkdir(parents=True, exist_ok=False)
-        try:
-            for index, uploaded_file in enumerate(files, start=1):
-                if not uploaded_file.filename:
-                    continue
-                stored_name = safe_photo_name(uploaded_file.filename, index)
-                if stored_name is None:
-                    raise ValueError(f"Unsupported image type: {uploaded_file.filename}")
-                destination = job_dir / stored_name
-                uploaded_file.save(destination)
-                if not valid_image_file(destination):
-                    raise ValueError(f"Not a readable JPEG, PNG, or WebP image: {uploaded_file.filename}")
-                saved.append({
-                    "id": uuid.uuid4().hex,
-                    "filename": Path(secure_filename(uploaded_file.filename)).name[:150],
-                    "stored_name": stored_name,
-                    "content_type": uploaded_file.mimetype or "application/octet-stream",
-                    "size": destination.stat().st_size,
-                })
-            if not saved:
-                raise ValueError("Choose at least one image.")
-            name = "".join(
-                character for character in request.form.get("name", "")
-                if character.isprintable()
-            )[:100].strip() or "Image upload"
-            created_at = utc_now()
-            db.execute(
-                "INSERT INTO portal_jobs (id, name, status, created_at) VALUES (?, ?, 'pending', ?)",
-                (job_id, name, created_at),
-            )
-            db.executemany(
-                """
-                INSERT INTO portal_photos (id, job_id, filename, stored_name, content_type, size)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
-                [
-                    (photo["id"], job_id, photo["filename"], photo["stored_name"],
-                     photo["content_type"], photo["size"])
-                    for photo in saved
-                ],
-            )
-            db.execute(
-                "UPDATE portal_invites SET used_at = ? WHERE token_hash = ? AND used_at IS NULL",
-                (created_at, token_hash),
-            )
-            return jsonify({"success": True, "job_id": job_id}), 201
-        except ValueError as error:
-            shutil.rmtree(job_dir, ignore_errors=True)
-            return jsonify({"error": str(error)}), 400
-        except Exception:
-            shutil.rmtree(job_dir, ignore_errors=True)
-            raise
-
-
-@app.route("/api/portal/jobs/claim", methods=["POST"])
-def portal_claim_job():
-    auth_error = portal_operator_required()
-    if auth_error:
-        return auth_error
-    now = time.time()
-    with db_session() as db:
-        db.execute("BEGIN IMMEDIATE")
-        row = db.execute(
-            """
-            SELECT * FROM portal_jobs
-            WHERE status = 'pending' OR (status = 'claimed' AND lease_until < ?)
-            ORDER BY created_at LIMIT 1
-            """,
-            (now,),
-        ).fetchone()
-        if not row:
-            return jsonify({"job": None})
-        db.execute(
-            "UPDATE portal_jobs SET status = 'claimed', lease_until = ? WHERE id = ?",
-            (now + 300, row["id"]),
-        )
-        return jsonify({"job": portal_job_payload(db, row)})
-
-
-@app.route("/api/portal/jobs/<job_id>/photos/<photo_id>")
-def portal_download_photo(job_id, photo_id):
-    auth_error = portal_operator_required()
-    if auth_error:
-        return auth_error
-    with db_session() as db:
-        photo = db.execute(
-            "SELECT stored_name FROM portal_photos WHERE id = ? AND job_id = ?",
-            (photo_id, job_id),
-        ).fetchone()
-    if not photo:
-        return jsonify({"error": "Photo not found."}), 404
-    return send_from_directory(Path(app.config["UPLOAD_FOLDER"]) / job_id, photo["stored_name"])
-
-
-@app.route("/api/portal/jobs/<job_id>/<action>", methods=["POST"])
-def portal_job_action(job_id, action):
-    auth_error = portal_operator_required()
-    if auth_error:
-        return auth_error
-    if action not in {"received", "release"}:
-        return jsonify({"error": "Unknown job action."}), 404
-    with db_session() as db:
-        job = db.execute("SELECT status FROM portal_jobs WHERE id = ?", (job_id,)).fetchone()
-        if not job:
-            return jsonify({"error": "Job not found."}), 404
-        if action == "received":
-            db.execute(
-                "UPDATE portal_jobs SET status = 'received', lease_until = NULL WHERE id = ?",
-                (job_id,),
-            )
-        else:
-            db.execute(
-                "UPDATE portal_jobs SET status = 'pending', lease_until = NULL WHERE id = ?",
-                (job_id,),
-            )
-    return jsonify({"success": True})
-
-
 @app.route("/outputs/<path:filename>")
 def serve_output(filename):
     return send_from_directory(app.config["OUTPUT_FOLDER"], filename)
 
 
 if __name__ == "__main__":
-    host = "0.0.0.0" if PORTAL_MODE else os.environ.get("OPERATOR_HOST", "127.0.0.1")
+    host = os.environ.get("OPERATOR_HOST", "127.0.0.1")
     port = int(os.environ.get("PORT", "5000"))
     app.run(host=host, port=port, debug=False)

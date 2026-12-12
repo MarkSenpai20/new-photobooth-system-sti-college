@@ -1,83 +1,129 @@
-# STI Photobooth Operator System
+# STI Photobooth
 
-The customer camera kiosk and self-service strip generation have been removed. The system now has two roles:
+The public camera kiosk has been removed. Customers use a static upload page; the operator runs the Python app locally to receive jobs, arrange images, edit layouts, and generate print files.
 
-- **Hosted upload portal:** Customers upload JPEG, PNG, or WebP images using a private, one-use link. The portal stores the originals and queues each upload job.
-- **Local operator app:** The booth workstation polls the portal over outbound HTTPS, downloads jobs, lets the operator select and order photos, edits templates, and creates a strip image and print-ready PDF.
+## Architecture
 
-The upload portal and operator app use the same Flask/Pillow codebase. The hosted portal does not expose operator or rendering endpoints. The image processor remains local to the operator workstation.
+```text
+Customer browser
+  └─ GitHub Pages static upload page
+       └─ Cloudflare Worker (invite validation and API)
+            └─ Private Cloudflare R2 bucket
+                 ├─ photos/<job-id>/<index>.<ext>
+                 └─ jobs/<job-id>.json   (upload queue and received state)
+                      ↑
+Local Python operator app ── outbound HTTPS poll/download/ack
+```
 
-## Local operator workstation
+There is **no SQL database** and no Flask app exposed to the internet. R2 object storage is the shared transport: image objects hold the files and a small JSON manifest is the queue record. The local app initiates all cloud requests, so the booth computer needs no inbound port forwarding or public IP. Pillow remains the local print renderer.
 
-1. Install Python 3.10+ and the dependencies:
-   ```bash
-   python -m pip install -r requirements.txt
-   ```
-2. Set `PORTAL_URL` to the hosted portal's HTTPS URL and `PORTAL_OPERATOR_TOKEN` to the same secret configured on the portal. Keep this secret private; do not commit it.
-3. Start the operator app:
-   ```bash
-   python app.py
-   ```
-4. Open `http://127.0.0.1:5000`. The app checks for new cloud uploads every 30 seconds; **Sync cloud uploads** checks immediately.
+Each private link is signed by the Worker, expires after 24 hours, and is bound to one upload batch. Images are limited to JPEG, PNG, or WebP, up to 30 files, 25 MB per image, and 200 MB per batch. A completed upload remains in R2 after the operator downloads it; download acknowledgement changes the manifest status but does not delete the originals. Configure an R2 lifecycle rule or manually remove old jobs if retention should be limited.
 
-On Windows PowerShell, set the connection variables before starting the app:
+The object-manifest queue is designed for **one operator workstation**. Do not run simultaneous sync workers against the same bucket; R2 object updates do not provide a transactional queue claim. Repeated syncs from the same workstation are safe and will not re-download jobs already present locally.
+
+## 1. Configure the GitHub Pages site
+
+1. In `site/config.js`, set `apiBaseUrl` to the Worker URL you will deploy in the next step. It looks like `https://sti-photobooth-upload.<your-account>.workers.dev`.
+2. Set `ALLOWED_ORIGIN` and `UPLOAD_PAGE_URL` in `cloudflare/wrangler.toml`:
+   - `ALLOWED_ORIGIN` is the Pages origin only, e.g. `https://YOUR_GITHUB_USERNAME.github.io`.
+   - `UPLOAD_PAGE_URL` is the full repository Pages URL, including its path and trailing slash, e.g. `https://YOUR_GITHUB_USERNAME.github.io/YOUR_REPOSITORY/`.
+3. In the GitHub repository, open **Settings → Pages** and set the publishing source to **GitHub Actions**.
+4. Push to the `Version_2` branch. The workflow at `.github/workflows/pages.yml` publishes the `site/` directory. The customer page URL is the value configured as `UPLOAD_PAGE_URL`.
+
+The order above lets you reserve the final Worker URL before the first deployment. If the `workers.dev` URL differs from the placeholder, update `site/config.js` and push again to redeploy Pages.
+
+## 2. Create and deploy the Cloudflare Worker and R2 bucket
+
+Install Node.js/npm, create or log in to a Cloudflare account, then from the repository root:
+
+```bash
+npx wrangler login
+npx wrangler r2 bucket create sti-photobooth-uploads
+```
+
+Create two independent random secrets locally:
+
+```bash
+python -c "import secrets; print(secrets.token_urlsafe(48))"
+python -c "import secrets; print(secrets.token_urlsafe(48))"
+```
+
+Use the first for `OPERATOR_TOKEN`, the second for `INVITE_SECRET`. Do not put either value in source control or in the Pages JavaScript. Set the Worker secrets and deploy:
+
+```bash
+npx wrangler secret put OPERATOR_TOKEN --config cloudflare/wrangler.toml
+npx wrangler secret put INVITE_SECRET --config cloudflare/wrangler.toml
+npx wrangler deploy --config cloudflare/wrangler.toml
+```
+
+When Wrangler prompts for each secret, paste the generated value. The Worker uses the private R2 binding declared in `cloudflare/wrangler.toml`; R2 is never made public. `OPERATOR_TOKEN` authenticates the booth computer. `INVITE_SECRET` signs expiring upload links. The customer site only receives a signed invite URL, never either Worker secret.
+
+Cloudflare currently lists free R2 allowances and a Workers Free request quota. Quotas, eligibility, and prices can change; see [R2 pricing](https://developers.cloudflare.com/r2/pricing/) and [Workers limits](https://developers.cloudflare.com/workers/platform/limits/). Monitor bucket usage and configure lifecycle cleanup for uploaded originals if appropriate.
+
+## 3. Run the local operator app
+
+Install Python 3.10+ and dependencies:
+
+```bash
+python -m pip install -r requirements.txt
+```
+
+In PowerShell, set the deployed Worker URL and the exact `OPERATOR_TOKEN` secret you created above, then start the app:
 
 ```powershell
-$env:PORTAL_URL = "https://your-upload-host.example"
-$env:PORTAL_OPERATOR_TOKEN = "your-long-random-secret"
+$env:PORTAL_URL = "https://sti-photobooth-upload.YOUR_SUBDOMAIN.workers.dev"
+$env:PORTAL_OPERATOR_TOKEN = "paste-the-OPERATOR_TOKEN-value-here"
 python app.py
 ```
 
-For a local WSGI server instead of Flask's development server:
+Open `http://127.0.0.1:5000`. Select **Create private upload link** and send that URL to the intended customer. The app checks for new uploads every 30 seconds; **Sync cloud uploads** checks immediately. A download is acknowledged in R2 after the local files have been validated and written. Original files remain in R2 and in the local `uploads/` folder.
+
+For Bash shells, export the same variables:
 
 ```bash
-waitress-serve --host=127.0.0.1 --port=5000 app:app
+export PORTAL_URL="https://sti-photobooth-upload.YOUR_SUBDOMAIN.workers.dev"
+export PORTAL_OPERATOR_TOKEN="paste-the-OPERATOR_TOKEN-value-here"
+python app.py
 ```
 
-The app binds to loopback by default, so it is not exposed to the LAN. `DATA_DIR` can point to a dedicated local data directory; it holds received originals, generated print files, settings, and the portal queue database.
+The Flask operator app binds to `127.0.0.1` by default. Keep it local; do not expose its admin endpoints to the public internet.
 
-## Hosted upload portal
+## Local development without deploying
 
-Deploy this repository to a Python host that provides **HTTPS and persistent disk storage**. Configure:
-
-| Variable | Purpose |
-| --- | --- |
-| `APP_MODE` | Set to `portal`. |
-| `DATA_DIR` | Path on the host's persistent disk. Uploaded originals and the SQLite queue are stored here. |
-| `PORTAL_OPERATOR_TOKEN` | Long random secret used by the local operator app to claim/download jobs. |
-| `PORT` | Listening port provided by the hosting platform, if applicable. |
-
-Start the hosted service behind the provider's HTTPS termination:
+To try the Pages uploader and Worker locally, use Wrangler's local R2 emulation plus a static file server. Set `ALLOWED_ORIGIN` in `cloudflare/wrangler.toml` to `http://127.0.0.1:8000`, set `UPLOAD_PAGE_URL` to `http://127.0.0.1:8000/`, and temporarily set `site/config.js` to `http://127.0.0.1:8787`. In separate terminals:
 
 ```bash
-waitress-serve --host=0.0.0.0 --port="$PORT" app:app
+npx wrangler dev --config cloudflare/wrangler.toml \
+  --var OPERATOR_TOKEN:local-operator-secret \
+  --var INVITE_SECRET:local-invite-secret
 ```
-
-From the local operator app, create a private upload link and send it to the intended uploader. Each link expires after 24 hours and permits one batch of up to 30 images. Keep `PORTAL_OPERATOR_TOKEN` secret. Configure the local workstation with that token and the portal URL:
 
 ```bash
-PORTAL_URL=https://your-upload-host.example
-PORTAL_OPERATOR_TOKEN=your-long-random-secret
+python -m http.server 8000 --directory site
 ```
 
-The portal needs persistent storage: ephemeral deployment filesystems will lose images and queue data on restart. Uploads are retained in cloud storage and in the local `uploads/` folder after synchronization; there is no automatic expiration or deletion.
+```bash
+PORTAL_URL=http://127.0.0.1:8787 \
+PORTAL_OPERATOR_TOKEN=local-operator-secret \
+python app.py
+```
+
+Open `http://127.0.0.1:5000`, create a private link, and open it in a browser. Wrangler stores its local R2 simulation under `.wrangler/state/`; do not commit that data. Restore the production Pages/Worker URLs before deploying.
 
 ## Operator workflow
 
-1. Create a blank template or upload a transparent PNG overlay.
-2. Select **Edit selected template** to add rectangular photo slots or draw polygon slots. Drag points/centers to position them, zoom to work precisely, choose a mask shape, move slots up/down to set photo order, and preview the current layout with selected job photos.
-3. Sync a customer upload or add photos from the operator computer.
-4. Select photos in the order they should appear, choose the template and copy count, then generate the strip and PDF.
+1. Upload a transparent PNG template or create a blank one.
+2. Edit the layout: add rectangular or polygon slots, drag points, choose masks, zoom, reorder slots, and preview with selected photos.
+3. Sync a customer upload or add local images, then select photos in the intended strip order.
+4. Generate the JPEG strip and print-ready A4 PDF.
 
-Template slot configuration is saved as JSON beside its PNG and consumed by Pillow for final rendering. Generated files are saved in `outputs/`.
+Layouts are stored as JSON beside each template and rendered locally by Pillow. Customer uploads and generated output stay operator-controlled; cloud originals are not automatically deleted.
 
-## Local development portal
-
-The portal can be run locally for testing (use two terminals for portal and operator):
+## Tests
 
 ```bash
-APP_MODE=portal PORT=5001 DATA_DIR=./portal-data \
-PORTAL_OPERATOR_TOKEN=replace-with-a-long-random-secret python app.py
+python -m unittest discover -s tests -v
+node --test tests/worker.test.mjs
+node --check cloudflare/worker.js
+node --check site/upload.js
 ```
-
-Set the operator process's `PORTAL_URL` to `http://127.0.0.1:5001` and use the same operator token. Create a test upload link from the operator page. Plain HTTP is permitted only for `localhost`/`127.0.0.1`; use HTTPS for any deployed portal.

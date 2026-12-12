@@ -1,6 +1,4 @@
 __pycache__/
 uploads/
 outputs/
-portal.sqlite3
-portal.sqlite3-shm
-portal.sqlite3-wal
+.wrangler/

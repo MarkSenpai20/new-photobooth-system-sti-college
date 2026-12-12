@@ -1,0 +1,11 @@
+name = "sti-photobooth-upload"
+main = "worker.js"
+compatibility_date = "2026-12-12"
+
+[[r2_buckets]]
+binding = "UPLOADS"
+bucket_name = "sti-photobooth-uploads"
+
+[vars]
+ALLOWED_ORIGIN = "https://YOUR_GITHUB_USERNAME.github.io"
+UPLOAD_PAGE_URL = "https://YOUR_GITHUB_USERNAME.github.io/YOUR_REPOSITORY/"
