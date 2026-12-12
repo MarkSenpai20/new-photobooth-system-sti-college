@@ -22,7 +22,7 @@ def get_template_config(template_path):
             return json.load(f)
     return None
 
-def create_photostrip(image_paths, output_path, template_path=None, custom_coords=None, bg_color="#ffffff", shapes=None, overlays_data=None):
+def create_photostrip(image_paths, output_path, template_path=None, custom_coords=None, bg_color="#ffffff", shapes=None, overlays_data=None, layout_config=None):
     if overlays_data is None: overlays_data = []
     if shapes is None: shapes = []
     
@@ -53,7 +53,7 @@ def create_photostrip(image_paths, output_path, template_path=None, custom_coord
         canvas.convert("RGB").save(output_path, "JPEG", quality=95)
         return output_path
 
-    config = get_template_config(template_path)
+    config = layout_config if layout_config is not None else get_template_config(template_path)
     
     if not config or not config.get('slots'):
         # Fallback Auto-Spacing
@@ -80,9 +80,7 @@ def create_photostrip(image_paths, output_path, template_path=None, custom_coord
             
             img.putalpha(mask)
             
-            temp_layer = Image.new('RGBA', canvas.size, (0,0,0,0))
-            temp_layer.paste(img, (margin, y_offset))
-            canvas = Image.alpha_composite(canvas, temp_layer)
+            canvas.alpha_composite(img, dest=(margin, y_offset))
             y_offset += img_height + margin
     else:
         slots = config['slots']
@@ -123,7 +121,7 @@ def create_photostrip(image_paths, output_path, template_path=None, custom_coord
             # If it's a plain template, use the user's selected shape. Otherwise, stick to the template's defined shape.
             slot_shape = shapes[i] if (i < len(shapes) and template_path and 'plain_' in os.path.basename(template_path)) else slot.get('shape', 'rectangle')
             
-            if len(target_quad) == 4 and slot_shape == 'rectangle':
+            if len(target_quad) == 4 and slot_shape in {'rect', 'rectangle'}:
                 source_canvas_quad = [(0,0), (img.width,0), (img.width,img.height), (0,img.height)]
                 coeffs = find_coeffs(source_canvas_quad, target_quad)
                 warped = img.transform((strip_width, strip_height), Image.PERSPECTIVE, coeffs, Image.BICUBIC)

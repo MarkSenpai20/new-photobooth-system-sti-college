@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Upload photos</title>
+    <link rel="icon" href="data:,">
+    <link rel="stylesheet" href="/static/operator.css">
+</head>
+<body class="upload-page">
+    <main class="upload-card">
+        <p class="eyebrow">STI PHOTOBOOTH</p>
+        <h1>Send your photos</h1>
+        <p>Choose your photos using the private upload link supplied by the booth operator.</p>
+        <form id="uploadForm">
+            <input id="inviteToken" name="invite_token" type="hidden" value="{{ invite_token }}">
+            <label for="name">Name or group (optional)</label>
+            <input id="name" name="name" maxlength="100" autocomplete="name" placeholder="Your name or group">
+
+            <label for="photos">Photos (up to 30)</label>
+            <input id="photos" name="photos" type="file" accept="image/jpeg,image/png,image/webp" multiple required>
+            <small>JPEG, PNG, or WebP. Maximum combined upload: 200 MB.</small>
+
+            <button type="submit">Upload photos</button>
+        </form>
+        <p id="uploadStatus" role="status" aria-live="polite"></p>
+    </main>
+    <script src="/static/upload.js"></script>
+</body>
+</html>

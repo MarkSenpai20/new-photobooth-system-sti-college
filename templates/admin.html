@@ -1,115 +1,121 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Photobooth Admin</title>
-    <style>
-        body { font-family: sans-serif; background: #f0f0f0; padding: 20px; }
-        .container { max-width: 600px; margin: auto; }
-        .card { background: #fff; padding: 20px; margin-bottom: 20px; border-radius: 8px; box-shadow: 0 2px 5px rgba(0,0,0,0.1); }
-        button { padding: 10px 15px; background: #3498db; color: #fff; border: none; border-radius: 4px; cursor: pointer; margin: 5px; }
-        button:hover { background: #2980b9; }
-        
-        /* Editor Modal */
-        #editorModal { display: none; position: fixed; top: 0; left: 0; width: 100%; height: 100%; background: rgba(0,0,0,0.9); z-index: 100; flex-direction: column; }
-        #editorModal.active { display: flex; }
-        .editor-tools { background: #333; padding: 10px; color: white; display: flex; gap: 10px; align-items: center; }
-        .canvas-container { flex: 1; display: flex; justify-content: center; align-items: center; overflow: hidden; padding: 20px; }
-        canvas { background: url('data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAYAAAAf8/9hAAAAMUlEQVQ4T2NkYGAQYcAP3hNUIKxgYWA4z4ADUDSiAEMwYNAhAANs4sMMQAYMhmOQjAAAcOch8b9N33cAAAAASUVORK5CYII=') repeat; cursor: crosshair; max-width: 100%; max-height: 100%; object-fit: contain; box-shadow: 0 4px 10px rgba(0,0,0,0.5); }
-        
-        .slot-panel { background: #222; padding: 10px; color: white; width: 300px; overflow-y: auto;}
-        .slot-item { background: #444; margin-bottom: 10px; padding: 10px; border-radius: 4px; }
-        .slot-item h4 { margin: 0 0 5px 0; }
-        .slot-item select { width: 100%; margin-bottom: 5px; }
-
-        /* Responsive */
-        @media (max-width: 768px) {
-            .plain-template-creator { flex-direction: column !important; }
-            .plain-template-creator > div { width: 100%; margin-bottom: 20px; }
-            .editor-modal-body { flex-direction: column !important; }
-            .slot-panel { width: 100%; max-height: 300px; }
-            .editor-tools { flex-wrap: wrap; }
-        }
-    </style>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Photobooth Operator</title>
+    <link rel="icon" href="data:,">
+    <link rel="stylesheet" href="/static/operator.css">
 </head>
 <body>
-    <div class="container">
-        <h1>🛠️ Photobooth Admin Dashboard</h1>
-        
-        <div class="card">
-            <h2>1. Upload External Template</h2>
-            <input type="file" id="templateFile" accept="image/png">
-            <button onclick="uploadTemplate()">Upload Template</button>
+    <header class="page-header">
+        <div>
+            <h1>Photobooth Operator</h1>
+            <p>Receive uploads, arrange photos, and prepare print-ready strips.</p>
         </div>
+        <span class="header-badge">Operator workstation</span>
+    </header>
 
-        <div class="card">
-            <h2>2. Create Plain Template</h2>
-            <div class="plain-template-creator" style="display: flex; gap: 20px; align-items: flex-start;">
-                <div style="flex: 1;">
-                    <label>Name (e.g. 4_strip_classic):</label><br>
-                    <input type="text" id="plainName" style="margin-bottom:10px; width:100%; padding:5px;"><br>
-                    
-                    <label>Width (px):</label><br>
-                    <input type="number" id="plainWidth" value="600" oninput="updatePlainPreview()" style="margin-bottom:10px; width:100%; padding:5px;"><br>
-                    
-                    <label>Height (px):</label><br>
-                    <input type="number" id="plainHeight" value="1800" oninput="updatePlainPreview()" style="margin-bottom:10px; width:100%; padding:5px;"><br>
-                    
-                    <button onclick="createPlainTemplate()" style="background:#27ae60; margin:0; width:100%;">Create Template</button>
+    <main class="operator-main">
+        <section class="panel">
+            <h2>Incoming photo jobs</h2>
+            <p>Cloud uploads are pulled to this workstation over HTTPS. Uploaded originals remain in the portal and here.</p>
+            <div class="toolbar">
+                <button id="createInviteButton" class="secondary" type="button">Create private upload link</button>
+                <button id="syncButton" class="primary" type="button">Sync cloud uploads</button>
+                <label for="localFiles">Add photos from this computer</label>
+                <input id="localFiles" type="file" accept="image/jpeg,image/png,image/webp" multiple>
+                <input id="localJobName" class="field" maxlength="100" placeholder="Job name (optional)">
+                <button id="localUploadButton" class="secondary" type="button">Add local job</button>
+            </div>
+            <div class="toolbar" style="margin-top:12px">
+                <input id="inviteLink" class="field" type="url" readonly aria-label="Private customer upload link" style="flex:1;min-width:260px" hidden>
+                <button id="copyInviteButton" class="secondary" type="button" hidden>Copy link</button>
+            </div>
+            <p id="syncStatus" class="status" role="status" aria-live="polite"></p>
+        </section>
+
+        <section class="panel">
+            <div class="job-layout">
+                <div>
+                    <h2>Jobs</h2>
+                    <div id="jobList" class="job-list"><div class="empty-state">Loading jobs…</div></div>
                 </div>
-                
-                <!-- Live Preview Box -->
-                <div style="width: 200px; display: flex; flex-direction: column; align-items: center; justify-content: center;">
-                    <div style="margin-bottom: 5px; font-size: 12px; color: #555;">Live Shape Preview</div>
-                    <div style="width: 200px; height: 200px; display: flex; align-items: center; justify-content: center; background: #e0e0e0; border-radius: 8px; border: 1px dashed #aaa;">
-                        <div id="plainPreviewBox" style="background: white; border: 2px solid #333; box-shadow: 0 4px 8px rgba(0,0,0,0.2);"></div>
+                <div>
+                    <h2 id="activeJobTitle">Choose a job</h2>
+                    <p id="activeJobMeta">Photos from selected uploads will appear here.</p>
+                    <div id="photoGrid" class="photo-grid"><div class="empty-state">No job selected.</div></div>
+                    <div class="job-tools">
+                        <button id="selectAllButton" class="secondary" type="button">Select all</button>
+                        <label for="templateSelect">Template</label>
+                        <select id="templateSelect" aria-label="Photostrip template"></select>
+                        <label for="copiesSelect">Copies</label>
+                        <select id="copiesSelect" aria-label="Copies per page">
+                            <option value="1">1</option><option value="2">2</option>
+                            <option value="3">3</option><option value="4">4</option>
+                        </select>
+                        <button id="generateButton" class="primary" type="button" disabled>Generate print files</button>
+                    </div>
+                    <div id="resultArea" hidden>
+                        <img id="resultPreview" alt="Generated photostrip preview" style="max-width:180px;max-height:360px;border:1px solid #dfe4ec;border-radius:6px">
+                        <div class="result-links">
+                            <a id="stripLink" target="_blank" rel="noopener">Open strip image</a>
+                            <a id="pdfLink" target="_blank" rel="noopener">Open print PDF</a>
+                        </div>
                     </div>
                 </div>
             </div>
-        </div>
+        </section>
 
-        <div class="card">
-            <h2>3. Active Settings</h2>
-            <label>Select Default Active Template:</label>
-            <select id="templateSelect"></select>
-            <button onclick="openEditor()">✏️ Edit Layout</button>
+        <section class="panel">
+            <h2>Templates and print settings</h2>
+            <div class="settings-grid">
+                <label for="autoPrint"><input id="autoPrint" type="checkbox"> Automatically print generated PDF (Windows)</label>
+                <button id="saveSettingsButton" class="secondary" type="button">Save settings</button>
+                <button id="openEditorButton" class="secondary" type="button">Edit selected template</button>
+            </div>
+            <div class="template-management" style="margin-top:18px">
+                <div>
+                    <h3>Upload a PNG template</h3>
+                    <input id="templateFile" type="file" accept="image/png">
+                    <button id="uploadTemplateButton" class="secondary" type="button">Upload template</button>
+                </div>
+                <div>
+                    <h3>Create a blank layout</h3>
+                    <input id="plainName" class="field" placeholder="Template name">
+                    <input id="plainWidth" class="field" type="number" min="100" max="5000" value="600" aria-label="Template width">
+                    <input id="plainHeight" class="field" type="number" min="100" max="6000" value="1800" aria-label="Template height">
+                    <button id="createPlainButton" class="secondary" type="button">Create template</button>
+                </div>
+            </div>
+            <p id="settingsStatus" class="status" role="status" aria-live="polite"></p>
+        </section>
+    </main>
 
-            <br><br>
-            <label>
-                <input type="checkbox" id="autoPrint"> Enable Auto-Print (Windows only)
-            </label>
-            <br><br>
-            <button onclick="saveSettings()">Save Settings</button>
-        </div>
-        
-        <div class="card">
-            <a href="/" target="_blank">Launch Customer Kiosk</a>
-        </div>
-    </div>
-
-    <!-- Editor Modal -->
-    <div id="editorModal">
+    <div id="editorModal" role="dialog" aria-modal="true" aria-label="Template layout editor">
         <div class="editor-tools">
-            <button onclick="closeEditor()" style="background:#e74c3c;">Close</button>
-            <button onclick="saveLayout()" style="background:#2ecc71;">Save Config</button>
-            <button id="drawModeBtn" onclick="toggleDrawMode()" style="background:#9b59b6;">Draw Polygon Mask</button>
-            <button onclick="addSlot()">+ Add 4-Point Slot</button>
-            <div style="margin-left:20px; display:flex; gap:2px; background:#444; padding:2px; border-radius:4px;">
-                <button onclick="nudgeActiveSlot(0, -1)" title="Nudge Up">⬆️</button>
-                <button onclick="nudgeActiveSlot(0, 1)" title="Nudge Down">⬇️</button>
-                <button onclick="nudgeActiveSlot(-1, 0)" title="Nudge Left">⬅️</button>
-                <button onclick="nudgeActiveSlot(1, 0)" title="Nudge Right">➡️</button>
-            </div>
-            <span style="margin-left: 10px; font-size:12px;">Drag corners/edges to map perspective. Drag center to move shape. Or use Arrow Keys.</span>
+            <button id="closeEditorButton" type="button">Close</button>
+            <button id="saveLayoutButton" class="save-layout" type="button">Save layout</button>
+            <button id="drawModeBtn" type="button">Draw polygon slot</button>
+            <button id="addSlotButton" type="button">Add rectangular slot</button>
+            <button id="zoomOutButton" type="button" aria-label="Zoom out">−</button>
+            <span id="zoomLabel" class="zoom-label">Fit</span>
+            <button id="zoomInButton" type="button" aria-label="Zoom in">+</button>
+            <button id="fitCanvasButton" type="button">Fit</button>
+            <span>Drag corners or center to position photo slots. Use arrow keys for precise nudging.</span>
         </div>
-        <div class="editor-modal-body" style="display: flex; flex: 1; overflow: hidden;">
-            <div class="canvas-container">
-                <canvas id="editorCanvas"></canvas>
-            </div>
-            <div class="slot-panel" id="slotPanel">
-                <!-- Slots render here -->
-            </div>
+        <div class="editor-modal-body">
+            <div class="canvas-container"><canvas id="editorCanvas"></canvas></div>
+            <aside class="slot-panel">
+                <div id="slotPanel"></div>
+                <div class="layout-preview">
+                    <hr>
+                    <h3>Strip preview</h3>
+                    <button id="previewLayoutButton" type="button" disabled>Preview selected photos</button>
+                    <p id="layoutPreviewStatus" role="status" aria-live="polite"></p>
+                    <img id="layoutPreview" alt="Preview using the current layout" hidden>
+                </div>
+            </aside>
         </div>
     </div>
 
