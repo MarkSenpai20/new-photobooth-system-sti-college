@@ -17,6 +17,10 @@ Local Python operator app ── outbound HTTPS poll/download/ack
 
 There is **no SQL database** and no Flask app exposed to the internet. R2 object storage is the shared transport: image objects hold the files and a small JSON manifest is the queue record. The local app initiates all cloud requests, so the booth computer needs no inbound port forwarding or public IP. Pillow remains the local print renderer.
 
+### Supabase alternative (not connected yet)
+
+`supabase/schema.sql` creates a private Storage bucket and metadata tables for a possible Supabase migration. The per-image rows support selecting individual images or all pending images. After an image has been downloaded, validated, and safely saved locally, a trusted backend should mark it `cleanup_pending`, delete its object through the Supabase Storage API, then mark the row `deleted`. This makes cleanup retryable while retaining a small metadata/audit record. Do not delete from `storage.objects` with SQL; use the Storage API. The current app still uses Cloudflare R2 until the upload page, API, and local sync are migrated together.
+
 Each private link is signed by the Worker, expires after 24 hours, and is bound to one upload batch. Images are limited to JPEG, PNG, or WebP, up to 30 files, 25 MB per image, and 200 MB per batch. A completed upload remains in R2 after the operator downloads it; download acknowledgement changes the manifest status but does not delete the originals. Configure an R2 lifecycle rule or manually remove old jobs if retention should be limited.
 
 The object-manifest queue is designed for **one operator workstation**. Do not run simultaneous sync workers against the same bucket; R2 object updates do not provide a transactional queue claim. Repeated syncs from the same workstation are safe and will not re-download jobs already present locally.
